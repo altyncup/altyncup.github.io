@@ -800,14 +800,18 @@ async function addProblem(p){
 }
 
 /* ---------- фото ---------- */
+// Место на сервере ограничено: сторона до 1280 px, качество снижаем, пока файл не уложится в ~200 КБ.
+const PHOTO_SIDE=1280,PHOTO_BYTES=200*1024,PHOTO_Q=[0.7,0.6,0.5];
 async function compress(file){
   let src;
   try{src=await createImageBitmap(file,{imageOrientation:'from-image'});}
   catch(e){src=await new Promise((res,rej)=>{const u=URL.createObjectURL(file);const i=new Image();i.onload=()=>res(i);i.onerror=()=>rej({code:'bad_image'});i.src=u;});}
-  const w=src.width||src.naturalWidth,hh=src.height||src.naturalHeight;const s=Math.min(1,1600/Math.max(w,hh));
+  const w=src.width||src.naturalWidth,hh=src.height||src.naturalHeight;const s=Math.min(1,PHOTO_SIDE/Math.max(w,hh));
   const c=document.createElement('canvas');c.width=Math.round(w*s);c.height=Math.round(hh*s);
-  c.getContext('2d').drawImage(src,0,0,c.width,c.height);
-  return await new Promise((res,rej)=>c.toBlob(b=>b?res(b):rej({code:'bad_image'}),'image/jpeg',0.75));
+  const x=c.getContext('2d');x.imageSmoothingQuality='high';x.drawImage(src,0,0,c.width,c.height);
+  let out=null;
+  for(const q of PHOTO_Q){out=await new Promise((res,rej)=>c.toBlob(b=>b?res(b):rej({code:'bad_image'}),'image/jpeg',q));if(out.size<=PHOTO_BYTES)break;}
+  return out;
 }
 function pickPhoto(ctx){
   if(!ctx.cb&&!me()){pickSheet();return;}
