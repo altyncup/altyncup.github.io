@@ -13,7 +13,6 @@
 <link rel="icon" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-180.png">
 <style>:root{color-scheme:light;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}body{margin:0;font:14px system-ui}img{max-width:100%}[hidden]{display:none!important}</style>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
 <title>Смена AltynCup</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1675,8 +1674,38 @@ async function saveSet(){
   }catch(e){failToast(e);}
 }
 
-/* ---------- Supabase ---------- */
-const SB_URL='https://ordmutqhpeqkbzychhir.supabase.co',SB_KEY='sb_publishable_qyd00EeVC0LGI85tPiJaqQ_OQr6G8vw',DOMAIN='@altyncup.app';
+/* ---------- сервер (Cloudflare) ---------- */
+const API='https://smena.altyncup.workers.dev';
+// Маленький клиент сервера. Ответы в виде {data,error}, ошибки сети не бросает.
+function makeClient(){
+  let ses=null,key=null,keyAt=0,outCb=()=>{};try{ses=JSON.parse(LS.get('ses')||'null');}catch(e){}
+  async function call(method,path,body,type){
+    const headers={};if(ses)headers.authorization='Bearer '+ses.token;if(body!==undefined)headers['content-type']=type||'application/json';
+    try{const r=await fetch(API+path,{method,headers,body:body===undefined?undefined:type?body:JSON.stringify(body)});
+      const j=await r.json().catch(()=>null);
+      return r.ok?{data:j,error:null}:{data:null,error:{message:(j&&j.error)||'server '+r.status,status:r.status}};}
+    catch(e){return{data:null,error:{message:'нет связи',status:0}};}
+  }
+  async function fileKey(){if(!key||Date.now()-keyAt>12*3600e3){const {data}=await call('GET','/key');if(data){key=data.k;keyAt=Date.now();}}return key;}
+  const urlFor=(k,p)=>API+'/f/'+p+'?k='+k;
+  return{
+    rpc:(fn,args)=>call('POST','/rpc/'+fn,args||{}),
+    from(t){const f=[];let one=false;const q={select:()=>q,order:()=>q,limit:()=>q,eq(c,v){f.push([c,'=',v]);return q;},lt(c,v){f.push([c,'<',v]);return q;},maybeSingle(){one=true;return q;},
+      then:(ok,bad)=>call('POST','/q',{t,f}).then(r=>one&&r.data?{data:r.data[0]||null,error:null}:r).then(ok,bad)};return q;},
+    ver:()=>call('GET','/ver'),
+    pushTest:()=>call('POST','/push-test',{}),
+    auth:{
+      async getSession(){return{data:{session:ses?{user:{id:ses.login}}:null}};},
+      async signIn(login,password){const r=await call('POST','/login',{login,password});if(r.data){ses=r.data;LS.set('ses',JSON.stringify(ses));}return{error:r.error};},
+      async signOut(){await call('POST','/logout',{});ses=null;LS.set('ses','null');outCb('SIGNED_OUT');},
+      onAuthStateChange(f){outCb=f;}},
+    storage:{from:()=>({
+      async createSignedUrls(ids){const k=await fileKey();return{data:k?ids.map(p=>({path:p,signedUrl:urlFor(k,p)})):null};},
+      async createSignedUrl(p){const k=await fileKey();return{data:k?{signedUrl:urlFor(k,p)}:null};},
+      upload:(p,blob,o)=>call('PUT','/f/'+p,blob,o.contentType),
+      remove:ids=>Promise.all(ids.map(p=>call('DELETE','/f/'+p)))})}
+  };
+}
 let sb=null;
 const ROLE={owner:'Владелец',manager:'Админ',barista:'Бариста',chef:'Шеф-бариста',cashier:'Кассир',runner:'Раннер'};
 const ROLE_PL={owner:'Владельцы',manager:'Админы',barista:'Бариста',chef:'Шеф-бариста',cashier:'Кассиры',runner:'Раннеры'};
@@ -1685,8 +1714,11 @@ const nowMs=()=>Date.now()+(S.skew||0);
 const SRV_ERR=['bad_old_pw','weak_pw','not_allowed','not_staff','already_in','already_out','not_sleeping','still_sleeping','break_used','no_break_right','not_in','no_day','no_task','no_mark','pw_taken','self_lock','not_found'];
 function dbErr(e){const m=String((e&&(e.message||e.details))||'');const k=SRV_ERR.find(x=>m.includes(x));
   return{code:k==='not_allowed'||k==='not_staff'||(e&&e.code==='42501')?'not_granted':k||'unavailable',message:m};}
-const live={},chans={},bumpT={};
-function onTable(t,fn){(live[t]=live[t]||new Set()).add(fn);if(!chans[t]&&sb)chans[t]=sb.channel('rt-'+t).on('postgres_changes',{event:'*',schema:'public',table:t},()=>bump(t)).subscribe();return()=>live[t].delete(fn);}
+const live={},bumpT={};let vers=null,polling=false;
+// Раз в 15 секунд спрашиваем номера версий таблиц и перечитываем только то, что изменилось.
+async function poll(){if(document.hidden||polling||!sb)return;polling=true;const {data}=await sb.ver();polling=false;if(!data)return;
+  if(vers)for(const t in data)if(data[t]!==vers[t])bump(t);vers=data;}
+function onTable(t,fn){(live[t]=live[t]||new Set()).add(fn);return()=>live[t].delete(fn);}
 function bump(t){clearTimeout(bumpT[t]);bumpT[t]=setTimeout(()=>{(live[t]||[]).forEach(f=>f());},200);}
 function refreshAll(){Object.keys(live).forEach(bump);}
 const RPC_TBL={crew_as:'days',crew_in:'days',crew_break:'days',mark_set:'days',mark_patch:'days',mark_clear:'days',crew_check:'days',ensure_day:'days',req_answer:'requests',problem_close:'problems',staff_create:'staff',staff_update:'staff',staff_update2:'staff',staff_set_pw:'staff'};
@@ -1766,7 +1798,7 @@ function viewLogin(){
   const err=h('p',{class:'err',role:'alert'});
   const go=h('button',{class:'btn gold block'},'Войти');
   const submit=async()=>{if(!pw.value.trim()){err.textContent='Введите пароль';return;}go.disabled=true;go.textContent='Вхожу…';
-    const {error}=await sb.auth.signInWithPassword({email:x.login+DOMAIN,password:pw.value.trim()});
+    const {error}=await sb.auth.signIn(x.login,pw.value.trim());
     if(error){go.disabled=false;go.textContent='Войти';err.textContent=/invalid/i.test(error.message)?'Неверный пароль. Пароль — имя и 4 цифры, например '+x.name+'1234.':'Не получилось войти: '+error.message;return;}
     LS.set('last',x.login);location.reload();};
   go.addEventListener('click',submit);pw.addEventListener('keydown',e=>{if(e.key==='Enter')submit();});
@@ -1865,9 +1897,7 @@ async function enablePush(){
 }
 async function syncPush(){if(!pushOk()||Notification.permission!=='granted')return;try{await pushSub();}catch(e){}}
 async function testPush(){
-  try{const {data:{session}}=await sb.auth.getSession();
-    const r=await fetch(SB_URL+'/functions/v1/push?test=1',{method:'POST',headers:{Authorization:'Bearer '+session.access_token,apikey:SB_KEY}});
-    const j=await r.json();toast(j.sent?'Отправлено — уведомление придёт через пару секунд':'На этом телефоне уведомления не включены. Нажмите «Включить».');}
+  try{const {data:j,error}=await sb.pushTest();if(error)throw error;toast(j.sent?'Отправлено — уведомление придёт через пару секунд':'На этом телефоне уведомления не включены. Нажмите «Включить».');}
   catch(e){toast('Не получилось отправить проверку. Проверьте интернет.');}
 }
 function pushState(){if(!pushOk())return isIOS()&&!isStandalone()?'ios':'none';return S.pushOn&&Notification.permission==='granted'?'on':Notification.permission;}
@@ -1941,7 +1971,7 @@ function onCfg(){
   if(!S.point||!pts.includes(S.point)){const saved=LS.get('point')||(S.me&&S.me.point);S.point=pts.includes(saved)?saved:pts[0];}
   subDays();subCur();
 }
-const BUILD='2026-11-20c';let updT=0;
+const BUILD='2026-12-29a';let updT=0;
 function checkUpdate(){if(Date.now()-updT<60e3)return;updT=Date.now();
   fetch(location.pathname+'?v='+Date.now(),{cache:'no-store'}).then(r=>r.ok?r.text():'').then(t=>{const m=t.match(/const BUILD='([^']+)'/);
     if(m&&m[1]!==BUILD&&!document.getElementById('layer').firstChild&&!Object.keys(S.busy||{}).length)location.reload();}).catch(()=>{});}
@@ -1950,12 +1980,12 @@ setInterval(checkUpdate,5*60e3);setTimeout(checkUpdate,3000);
 function tick(){S.now=nowMs();const d=businessDate(S.now);if(d!==S.today){S.today=d;if(S.cfg){subDays();subCur();}}if(S.tab!=='set')schedule();}
 async function boot(){
   schedule();
-  if(!window.supabase){S.fatal='Не удалось загрузить приложение. Проверьте интернет и обновите страницу.';S.ready=true;return schedule();}
-  sb=window.supabase.createClient(SB_URL,SB_KEY,{auth:{persistSession:true,autoRefreshToken:true}});
+  sb=makeClient();
   S.db=DB;S.assets=ASSETS;S.dl=DL;S.sample=null;
   const {data:{session}}=await sb.auth.getSession();
   if(!session){await loadLoginList();const last=LS.get('last');if(last&&S.loginList)S.loginSel=S.loginList.find(x=>x.login===last)||null;S.needLogin=true;S.ready=true;return schedule();}
-  const {data:row}=await sb.from('staff').select('login,name,role,active,point,title').eq('uid',session.user.id).maybeSingle();
+  const {data:row,error:rowErr}=await sb.from('staff').select('login,name,role,active,point,title').eq('login',session.user.id).maybeSingle();
+  if(rowErr&&rowErr.status!==401){S.fatal='Нет связи с сервером. Проверьте интернет и обновите страницу.';S.ready=true;return schedule();}
   if(!row||!row.active){await sb.auth.signOut();await loadLoginList();S.loginErr='Аккаунт отключён. Обратитесь к владельцу.';S.needLogin=true;S.ready=true;return schedule();}
   S.me=row;S.isOwner=row.role==='owner';S.uid=row.login;
   try{const t=await rpc('now_ms',{});S.skew=Number(t)-Date.now();}catch(e){S.skew=0;}
@@ -1967,8 +1997,8 @@ async function boot(){
   DB.doc('state/buy').onSnapshot(s=>{S.buy=s.exists?s.data():{};schedule();},()=>{});
   sb.auth.onAuthStateChange(ev=>{if(ev==='SIGNED_OUT')location.reload();});
   syncPush();if('serviceWorker' in navigator)navigator.serviceWorker.addEventListener('message',e=>{if(e.data&&e.data.type==='refresh')refreshAll();});
-  setInterval(tick,30000);setInterval(refreshAll,60000);
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden){tick();refreshAll();}});
+  setInterval(tick,30000);setInterval(poll,15000);setInterval(refreshAll,10*60000);poll();
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden){tick();poll();}});
 }
 boot();
 </script>
